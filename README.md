@@ -16,7 +16,7 @@ A lightweight Windows CLI in Rust that automates streaming and extracting large 
 ## Prerequisites
 
 - **OS:** Windows (x64)
-- **Rust toolchain** (to build from source)
+- **Rust toolchain** (Optional, to build from source)
 - **Runtime tools** (can be checked/installed via `streamx doctor --install-deps`):
   - [`rclone.exe`](https://rclone.org/) (`winget install Rclone.Rclone`)
   - [`7z.exe`](https://www.7-zip.org/) (`winget install 7zip.7zip`)
@@ -27,19 +27,28 @@ A lightweight Windows CLI in Rust that automates streaming and extracting large 
 
 ## Installation
 
-Build and install `streamx` to your Cargo `bin` directory (`%USERPROFILE%\.cargo\bin`):
+### Option 1: Download Pre-Built Binary (Recommended)
+1. Download `streamx-x86_64-pc-windows-msvc.zip` from the [GitHub Releases](../../releases/latest) page.
+2. Extract `streamx.exe` to a folder of your choice (e.g., `C:\Tools\streamx\`).
+3. *(Optional)* Add that folder to your Windows `PATH` so you can run `streamx` from any terminal.
 
+### Option 2: Install via Cargo (if Rust is installed)
+```powershell
+cargo install --git https://github.com/afnan47/streamx
+```
+Or from a local clone:
 ```powershell
 cargo install --path .
 ```
 
-Or build a standalone release binary at `target\release\streamx.exe`:
-
+### Option 3: Build from Source
 ```powershell
 cargo build --release
 ```
+The compiled binary will be at `target\release\streamx.exe`.
 
-Verify dependencies and USB tethering:
+### First-Time Dependency Setup
+Run `doctor` to verify `rclone.exe`, `7z.exe`, and `WinFsp` (or install any missing ones via `winget`):
 
 ```powershell
 streamx doctor
