@@ -2,6 +2,12 @@
 name = "directunpack"
 version = "0.1.0"
 edition = "2021"
+description = "Stream and extract large archives directly from Android to Windows over USB tethering or Wi-Fi"
+license = "MIT"
+repository = "https://github.com/afnan47/direct-unpack"
+readme = "README.md"
+keywords = ["windows", "cli", "rclone", "7zip", "android"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "dux"

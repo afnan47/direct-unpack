@@ -128,3 +128,9 @@ Run the unit tests:
 ```powershell
 cargo test
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
