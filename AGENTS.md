@@ -1,155 +1,123 @@
-# Implementation Plan: `streamx` (V1 Wrapper CLI)
+# AGENTS.md — Developer & Coding Agent Guide for `streamx`
 
-**Objective:** Build a lightweight, zero-hassle Windows CLI in Rust that automates the validated **Android FTP → USB Tethering → `rclone` + `WinFsp` → `7z.exe`** workflow—eliminating manual `ipconfig` lookups, `rclone obscure` commands, drive-letter juggling, double-space `Temp` traps, and Windows Sleep drops.
+`streamx` is a lightweight, Windows-only (x64) Rust CLI that automates streaming and extracting large archives directly from an Android phone over USB tethering or local Wi-Fi via **FTP/HTTP → `rclone` + `WinFsp` → `7z.exe`**.
 
-**Why V1 is Dramatically Simpler:**
-* **Zero `unsafe` COM / FFI:** Shells out to `rclone.exe` and `7z.exe` via `std::process::Command`.
-* **Zero custom HTTP/buffer engine:** `rclone` handles the network transport and `WinFsp` exposes a temporary read-only drive letter.
-* **Zero Android code:** Works out of the box with existing Android FTP apps (e.g., **Cx File Explorer**, **MiXplorer**, **Material Files**).
+It shells out to external Windows binaries (`rclone.exe`, `7z.exe`, `WinFsp`) and uses `windows-sys` for USB adapter discovery, disk space checks, process I/O counters, and sleep prevention.
 
 ---
 
-## Crate Stack (`Cargo.toml`)
+## Build, Test, and Release
 
-```toml
-[package]
-name = "streamx"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-clap = { version = "4", features = ["derive"] }
-thiserror = "2"
-ctrlc = "3"
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Power",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
-] }
+```powershell
+cargo check          # Fast compile check (Windows target only)
+cargo test           # Run unit tests (4 tests in src/extractor.rs)
+cargo build --release
 ```
 
+- **Test notes:** `extractor::tests::end_to_end_inspect_and_extract_mock_rar` silently returns early if `7z.exe` or `mock.rar` is absent in the environment; the other 3 tests in `src/extractor.rs` are pure unit tests for `7z.exe` output parsing.
+- **CI / Releases:** [.github/workflows/release.yml](.github/workflows/release.yml) runs on `windows-latest` when pushing `v*` tags (or via `workflow_dispatch`), executes `cargo test` and `cargo build --release`, and packages `streamx.exe`, `README.md`, and optional `LICENSE` into `streamx-x86_64-pc-windows-msvc.zip`.
+
 ---
 
-## Module Layout
+## Non-Negotiable Architecture Invariants
+
+Preserve these core design guarantees whenever adding features or modifying behavior:
+
+1. **Zero Disk Cache & Zero Config Files (`rclone`):**
+   - Always pass `--config NUL` to every `rclone` invocation (`lsf`, `mount`, `copyto`).
+   - Always pass `--read-only` and `--vfs-cache-mode off` to `rclone mount` so multi-gigabyte archives are never cached to `%LOCALAPPDATA%\rclone`.
+   - Never write plaintext passwords to disk; obscure them in memory via `mount::obscure_password` (`rclone obscure <pass>`) and pass connection strings inline (`:ftp,...:` or `:http,url=...:`).
+2. **No `%TEMP%` Staging:**
+   - Extract directly from the mounted WinFsp drive letter (`<DRIVE>:\<remote_path>`) into `-o <dest>` using `7z.exe x`.
+3. **Pre-Flight Space Guard:**
+   - Query free space on the nearest existing ancestor of `-o <dest>` via `platform::space::check_space` (`GetDiskFreeSpaceExW`) **before** starting `extract` or `copy`.
+   - Default headroom: **10 GiB** on `%SystemDrive%`, **2 GiB** on secondary drives (overrideable via `--force-space`).
+4. **Sleep Guard & Clean Teardown:**
+   - Hold `platform::power::SleepGuard` (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`) across `extract` and `copy`.
+   - Register every long-running `Child` in `CleanupRegistry` and wrap mounts in `MountGuard` so both normal exit and `Ctrl+C` kill child processes, tear down the WinFsp drive letter, and restore `ES_CONTINUOUS`.
+
+---
+
+## Repository & Module Map
 
 ```text
 streamx/
-├── Cargo.toml
+├── Cargo.toml                  # Dependencies: clap 4, thiserror 2, ctrlc 3, windows-sys 0.59
+├── .github/workflows/release.yml
 └── src/
-    ├── main.rs            # CLI dispatcher + global Ctrl+C cleanup coordination
-    ├── cli.rs             # clap subcommands: doctor, list, extract, copy
-    ├── deps.rs            # Detect WinFsp, rclone.exe, 7z.exe (+ optional winget helper)
-    ├── mount.rs           # Ephemeral rclone :ftp: / :http: mount + RAII unmount guard
-    ├── extractor.rs       # 7z.exe metadata parser (unpacked size) + direct extraction runner
+    ├── main.rs                 # Entry point, CleanupRegistry, Ctrl+C handler, command handlers
+    ├── cli.rs                  # clap structs/enums: Cli, Commands, ConnectionArgs, Protocol
+    ├── deps.rs                 # Locate rclone.exe, 7z.exe, WinFsp (+ interactive winget install)
+    ├── mount.rs                # Remote spec builder, drive picker, MountGuard, rclone mount runner
+    ├── extractor.rs            # 7z.exe l -slt parser, live stderr/IO-counter progress, x/t runner
     └── platform/
-        ├── mod.rs
-        ├── network.rs     # GetAdaptersAddresses USB RNDIS gateway discovery + TCP probe
-        ├── space.rs       # GetDiskFreeSpaceExW + OS drive headroom guard
-        └── power.rs       # RAII SetThreadExecutionState sleep guard
+        ├── mod.rs              # Exports network, power, space
+        ├── network.rs          # GetAdaptersAddresses USB RNDIS/NCM discovery + 1.5s TCP probe
+        ├── space.rs            # GetDiskFreeSpaceExW + %SystemDrive%/secondary headroom checks
+        └── power.rs            # RAII SleepGuard around SetThreadExecutionState
 ```
 
----
+### Key Symbols by Module
 
-## Phase 1: Dependency Checker & USB Gateway Discovery
-
-### 1.1 Pre-Flight Dependency Check (`src/deps.rs`)
-* Locate required external tools (check `PATH` + standard install paths):
-  * **`rclone.exe`**: `PATH` or `%LOCALAPPDATA%\Microsoft\WinGet\Links\rclone.exe`.
-  * **`7z.exe`**: `PATH` or `C:\Program Files\7-Zip\7z.exe`.
-  * **`WinFsp`**: Check for `C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll` (or `C:\Program Files\WinFsp\...`).
-* If any tool is missing, print the exact `winget` command (e.g., `winget install WinFsp.WinFsp`, `winget install Rclone.Rclone`, `winget install 7zip.7zip`) and offer an interactive `--install-deps` flag that runs them with user consent (avoids WinFsp GPLv3 bundling issues).
-
-### 1.2 USB RNDIS Gateway Discovery (`src/platform/network.rs`)
-* Call Win32 `GetAdaptersAddresses` (`GAA_FLAG_INCLUDE_GATEWAYS`) to find active (`IfOperStatusUp`) adapters whose description/friendly name matches `Remote NDIS`, `USB Ethernet`, or `RNDIS`.
-* Extract the IPv4 **Default Gateway** (the Android phone's IP on the USB tether subnet).
-* Run a fast TCP connect probe (1.5 s timeout) against `<gateway>:<port>` (default port `3721` for Cx File Explorer, configurable via `--port` / `--host`).
-* If unreachable, print plain-language remediation ("Enable USB tethering on phone", "Tap 'Start service' in your FTP app", or "Pass `--host <ip>` for Wi-Fi").
-
----
-
-## Phase 2: Ephemeral `rclone` Mount Manager (`src/mount.rs`)
-
-### 2.1 Zero-Config Credentials
-* Never write plaintext passwords to `rclone.conf`.
-* If `--password` (or prompt) is provided, invoke `rclone obscure <password>` in memory and capture stdout.
-* Pass backend parameters strictly via environment variables or on-the-fly connection strings with `--config NUL` (e.g., `:ftp,host=<ip>,port=<port>,user=<user>,pass=<obscured>:` — also support `--protocol http` for `:http,url=http://<ip>:<port>:` if the user runs an Android HTTP server).
-
-### 2.2 Zero-Disk-Cache Mount Flags
-* Scan `Z:` down to `M:` via `GetLogicalDrives()` to pick an unused drive letter automatically (overrideable via `--drive`).
-* Spawn `rclone mount` with **strict zero-disk-cache settings**:
-  ```text
-  rclone mount <remote> <DRIVE>: \
-    --config NUL \
-    --read-only \
-    --vfs-cache-mode off \
-    --no-modtime \
-    --ftp-concurrency 2 \
-    --retries 10 \
-    --low-level-retries 20 \
-    --contimeout 10s \
-    --timeout 30s
-  ```
-  *(Note: `--vfs-cache-mode off` is mandatory so `rclone` never caches a 195 GB archive to `C:\Users\...\AppData\Local\rclone`.)*
-* Poll `<DRIVE>:\` every 250 ms (up to 10 s) until readable; if the `rclone` child exits early, surface its captured `stderr` directly.
-
-### 2.3 Clean Unmount & `Ctrl+C` Guard
-* Wrap the `rclone` child process in an RAII `MountGuard` that kills and waits on `rclone` on `Drop` (which cleanly tears down the WinFsp virtual drive).
-* Register a `ctrlc` handler so pressing `Ctrl+C` mid-extraction terminates `7z.exe` and `rclone`, preventing orphaned ghost drive letters.
+- **`src/cli.rs`**:
+  - `Commands`: `Doctor(DoctorArgs)`, `List(ListArgs)`, `Extract(ExtractArgs)`, `Copy(CopyArgs)`.
+  - `ConnectionArgs`: shared `--host`, `--port` (default `3721`), `--user`, `--pass` (alias `--password`), `--protocol` (`ftp` | `http`).
+- **`src/main.rs`**:
+  - `CleanupRegistry` / `ChildHandle = Arc<Mutex<Option<Child>>>`: tracks active `rclone` and `7z.exe` children so `install_ctrlc_handler` can kill them and exit with code `130`.
+  - `resolve_and_probe`: calls `resolve_host` then `tcp_probe`.
+  - `run_doctor`, `run_list`, `run_extract`, `run_copy`, `query_remote_file_size`.
+- **`src/deps.rs`**:
+  - `find_rclone()`, `find_7z()`, `find_winfsp()` check `PATH` and standard Windows install locations (`%LOCALAPPDATA%\Microsoft\WinGet\Links\rclone.exe`, `Program Files`, `Program Files (x86)`).
+  - `ensure_tools(install_deps: bool) -> Result<ToolPaths, DepsError>`.
+- **`src/mount.rs`**:
+  - `build_remote_spec`, `join_remote_path`, `pick_drive_letter` (`Z:` down to `M:` via `GetLogicalDrives()`, or explicit `--drive`).
+  - `mount_ephemeral` spawns `rclone mount`, drains `stderr` on a background thread (capped at 32 KiB), and polls `<DRIVE>:\` every 250 ms for up to 10 s.
+  - `MountGuard` kills and waits on the `rclone` child in `unmount()` / `Drop`.
+- **`src/extractor.rs`**:
+  - `inspect_archive` / `parse_7z_slt_info`: parses `7z.exe l -slt`, skips `Folder = +`, sums `Size = <u64>` into `ArchiveInfo { unpacked_bytes, file_count }`.
+  - `wait_tracked_child`: shared non-blocking `try_wait()` loop (100 ms interval) used by both `extract` and `copy`.
+  - `extract_or_test`: spawns `7z.exe x` or `t` with `-bb1 -bsp2 -bso2 -y`, parses `stderr` via `parse_7z_stderr_segment` on a background thread, and polls `GetProcessIoCounters` in `wait_7z_with_progress` (0.5 s display refresh).
+- **`src/platform/network.rs`**:
+  - `discover_usb_gateways`: queries `GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS)` for `IfOperStatusUp` adapters matching `remote ndis`, `rndis`, `usb ethernet`, `usbncm`, `usb ncm`, or `cdc ncm`.
+  - `resolve_host` and `tcp_probe` (1500 ms `TcpStream::connect_timeout`).
+- **`src/platform/space.rs`**:
+  - `free_bytes_for_path`, `check_space`, `format_bytes`. Constants: `SYSTEM_DRIVE_HEADROOM` (`10 * GIB`), `SECONDARY_DRIVE_HEADROOM` (`2 * GIB`).
+- **`src/platform/power.rs`**:
+  - `SleepGuard::new()` / `Drop`.
 
 ---
 
-## Phase 3: Pre-Flight Space Guard & Direct Extraction
+## Coding Conventions & Patterns
 
-### 3.1 Space Guard (`src/platform/space.rs`)
-* Call `GetDiskFreeSpaceExW` on the destination directory (walking up to nearest existing ancestor).
-* Enforce safety headroom: **10 GiB** on `%SystemDrive%` (`C:`), **2 GiB** on secondary drives (overrideable via `--force-space`).
-
-### 3.2 Archive Inspection & Direct Extract (`src/extractor.rs`)
-* **Pre-Flight Unpacked Size:** Run `7z.exe l -slt <DRIVE>:\<remote_path>` and parse blocks:
-  * Skip directory entries (`Folder = +`).
-  * Sum `Size = <u64>` across all files to compute exact `total_unpacked_bytes`.
-  * Compare against `check_space(&dest, total_unpacked_bytes)`—abort **before** extracting if it won't fit.
-* **Direct Extraction (No `Temp` Staging):**
-  * Invoke `7z.exe x <DRIVE>:\<remote_path> -o<dest> -bb1 -bsp1 -y` (optionally `--test-only` runs `7z.exe t` for CRC verification).
-  * Inherit stdout/stderr so the user sees live `7z.exe` progress and percentage directly in the terminal.
-* **Direct File Copy (`streamx copy`):**
-  * Skip mounting entirely—invoke `rclone copyto --config NUL --progress --retries 10 --low-level-retries 20 <remote>/<file> <dest>` (uses `rclone`'s built-in resume/progress directly to disk without WinFsp overhead).
+- **Error handling:** Library modules (`deps`, `mount`, `extractor`, `platform::network`, `platform::space`) define structured `thiserror::Error` enums with actionable, user-facing remediation hints. `src/main.rs` converts module errors to `Result<(), String>` and prints `Error: {msg}` with `ExitCode::FAILURE`.
+- **Unsafe isolation:** Keep all `windows-sys` FFI inside `src/platform/` (or tightly scoped helpers like `extractor::query_io_counters`), and document any new required `windows-sys` feature flags in `Cargo.toml`.
+- **Windows-only assumption:** The crate targets Windows unconditionally (`windows-sys`, `std::os::windows`, `NUL` config path, drive letters).
+- **Keep docs aligned:** Update `README.md` whenever CLI subcommands, flags, protocols, or prerequisites change.
 
 ---
 
-## Phase 4: Sleep Guard & CLI UX (`src/platform/power.rs`, `src/cli.rs`)
+## Common Extension Playbooks
 
-### 4.1 Win32 Sleep Guard (`src/platform/power.rs`)
-* RAII `SleepGuard`:
-  * On start: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` (screen can turn off; Windows will not sleep).
-  * On `Drop`: `SetThreadExecutionState(ES_CONTINUOUS)`.
-* Active for the entire duration of `extract` and `copy`.
+### 1. Adding a New CLI Subcommand
+1. Add a variant to `Commands` and a `*Args` struct in `src/cli.rs` (flatten `ConnectionArgs` if it connects to the phone).
+2. Implement `run_<command>(...) -> Result<(), String>` in `src/main.rs` and dispatch to it in `main()`.
+3. Follow the standard pipeline where relevant: `deps::ensure_tools(false)` → `resolve_and_probe` → `build_remote_spec` → `check_space` → `SleepGuard::new()` → register `ChildHandle` with `CleanupRegistry` and wait via `wait_tracked_child`.
+4. Document the subcommand in `README.md`.
 
-### 4.2 CLI Subcommands (`src/cli.rs`)
-* `streamx doctor` — Verifies `WinFsp`, `rclone`, `7z.exe`, and detects the active USB RNDIS gateway IP.
-* `streamx list [--host <ip>] [--port 3721] [--path /]` — Lists files/archives on the phone via `rclone lsf` (no mount needed).
-* `streamx extract <remote_archive> -o <dest_dir> [--host <ip>] [--port 3721] [--user ...] [--pass ...] [--test-only] [--force-space]` — Full automated pipeline: discover → mount → inspect unpacked size → space check → sleep guard → `7z.exe x` → unmount.
-* `streamx copy <remote_file> -o <dest_file> [...]` — Direct resumable copy via `rclone copyto` + space check + sleep guard.
+### 2. Adding a New Transport Protocol / `rclone` Backend
+1. Add the variant to `Protocol` in `src/cli.rs`.
+2. Handle it in `mount::build_remote_spec` (`src/mount.rs`), building an inline `:backend,key=val,...:` spec and using `obscure_password` for passwords.
+3. Verify whether `rclone mount` flags (e.g., `--ftp-concurrency`) or default `--port` in `ConnectionArgs` need protocol-specific defaults or documentation.
 
----
-
-## Phase 5: V1 Verification Matrix
-
-| # | Test Case | How to Verify | Pass Condition |
-| :--- | :--- | :--- | :--- |
-| 1 | **Tool & USB check** | Run `streamx doctor` with phone USB tethering ON | Detects `WinFsp`, `rclone`, `7z`, and prints phone's RNDIS gateway IP. |
-| 2 | **Remote browse** | Run `streamx list` against phone FTP app | Prints top-level folders/archives without creating a drive letter or config file. |
-| 3 | **Zero-disk-cache check** | Run `streamx extract` on a 1–5 GB `.rar`/`.zip` | `%TEMP%` and `%LOCALAPPDATA%\rclone` stay at 0 bytes added; extracted files appear directly in `-o <dest>`. |
-| 4 | **Space-guard block** | Point `-o` to a drive/mock threshold with insufficient free space | Aborts *before* `7z.exe x` starts, printing required unpacked size vs. free space. |
-| 5 | **Clean Ctrl+C teardown** | Press `Ctrl+C` halfway through extraction | `7z.exe` and `rclone` exit cleanly; temporary drive letter disappears immediately; sleep lock released. |
-| 6 | **Screen-off endurance** | Extract a multi-GB archive with PC screen locked (plugged in) | Windows stays awake (`powercfg /requests` shows `streamx` active while running, cleared after exit) and extraction finishes. |
+### 3. Modifying `7z.exe` Invocation or Progress Output
+- `extract_or_test` passes `-bb1 -bsp2 -bso2 -y` with `stdout = Stdio::null()` and `stderr = Stdio::piped()`, redirecting 7-Zip's stdout stream to stderr so one reader thread captures both completed entries (`- ` / `T `) and live percentage lines (`...% ... - <path>`).
+- Any changes to 7-Zip output flags or parsing must preserve `parse_7z_stderr_segment` behavior and be covered by unit tests in `src/extractor.rs`.
 
 ---
 
-## Execution Order for Agent
-1. Implement **Phase 1** (`deps.rs`, `platform/network.rs`, `cli.rs` with `doctor` and `list`).
-2. Implement **Phase 2** (`mount.rs` with `--vfs-cache-mode off`, `--config NUL`, `MountGuard`, and `ctrlc` teardown).
-3. Implement **Phase 3 & 4** (`platform/space.rs`, `platform/power.rs`, `extractor.rs`, `extract` and `copy` commands).
-4. Run **Phase 5** verification against a real Android phone over USB tethering (or a local FTP/HTTP test server).
+## Pitfalls to Avoid
+
+- **Never block while holding `ChildHandle`:** Do not call `child.wait()` while holding the `Mutex<Option<Child>>` lock—this deadlocks `CleanupRegistry::kill_all` when the user presses `Ctrl+C`. Always poll with `try_wait()` (via `wait_tracked_child` or `wait_7z_with_progress`), releasing the lock between 100 ms sleeps.
+- **Always drain piped child output:** When spawning a child with `Stdio::piped()` (`rclone mount` and `7z.exe` `stderr`), spawn a background thread to continuously read until EOF; otherwise a full OS pipe buffer stalls the child process.
+- **Remote vs. mounted path normalization:** `mount::join_remote_path` trims leading `/` and `\` and joins with `/` for `rclone` specs; `run_extract` trims leading `/` and `\` before joining with `<DRIVE>:\` (`PathBuf::join` on Windows treats a leading `\` as root-relative and drops the drive letter).
+- **Avoid `rclone` flags that enable disk buffering:** Never add `--vfs-cache-mode writes|minimal|full` or omit `--config NUL`.
