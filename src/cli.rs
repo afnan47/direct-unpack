@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 /// Zero-hassle Windows CLI for streaming and extracting archives from Android over USB tethering.
 #[derive(Parser, Debug)]
-#[command(name = "streamx", version, about)]
+#[command(name = "dux", version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,

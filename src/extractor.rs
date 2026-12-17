@@ -583,7 +583,7 @@ Size = 5678
             .expect("test-only mock.rar");
 
         let out_dir = std::env::temp_dir().join(format!(
-            "streamx_test_extract_{}",
+            "directunpack_test_extract_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&out_dir);

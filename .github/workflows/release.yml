@@ -29,13 +29,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/streamx.exe dist/
+          Copy-Item target/release/dux.exe dist/
           Copy-Item README.md dist/
           if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
-          Compress-Archive -Path dist/* -DestinationPath streamx-x86_64-pc-windows-msvc.zip -Force
+          Compress-Archive -Path dist/* -DestinationPath direct-unpack-x86_64-pc-windows-msvc.zip -Force
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: streamx-x86_64-pc-windows-msvc.zip
+          files: direct-unpack-x86_64-pc-windows-msvc.zip
           generate_release_notes: true

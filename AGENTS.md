@@ -1,6 +1,6 @@
-# AGENTS.md — Developer & Coding Agent Guide for `streamx`
+# AGENTS.md — Developer & Coding Agent Guide for `DirectUnpack` (`dux`)
 
-`streamx` is a lightweight, Windows-only (x64) Rust CLI that automates streaming and extracting large archives directly from an Android phone over USB tethering or local Wi-Fi via **FTP/HTTP → `rclone` + `WinFsp` → `7z.exe`**.
+`DirectUnpack` (crate `directunpack`, CLI binary `dux.exe`) is a lightweight, Windows-only (x64) Rust CLI that automates streaming and extracting large archives directly from an Android phone over USB tethering or local Wi-Fi via **FTP/HTTP → `rclone` + `WinFsp` → `7z.exe`**.
 
 It shells out to external Windows binaries (`rclone.exe`, `7z.exe`, `WinFsp`) and uses `windows-sys` for USB adapter discovery, disk space checks, process I/O counters, and sleep prevention.
 
@@ -15,7 +15,7 @@ cargo build --release
 ```
 
 - **Test notes:** `extractor::tests::end_to_end_inspect_and_extract_mock_rar` silently returns early if `7z.exe` or `mock.rar` is absent in the environment; the other 3 tests in `src/extractor.rs` are pure unit tests for `7z.exe` output parsing.
-- **CI / Releases:** [.github/workflows/release.yml](.github/workflows/release.yml) runs on `windows-latest` when pushing `v*` tags (or via `workflow_dispatch`), executes `cargo test` and `cargo build --release`, and packages `streamx.exe`, `README.md`, and optional `LICENSE` into `streamx-x86_64-pc-windows-msvc.zip`.
+- **CI / Releases:** [.github/workflows/release.yml](.github/workflows/release.yml) runs on `windows-latest` when pushing `v*` tags (or via `workflow_dispatch`), executes `cargo test` and `cargo build --release`, and packages `dux.exe`, `README.md`, and optional `LICENSE` into `direct-unpack-x86_64-pc-windows-msvc.zip`.
 
 ---
 
@@ -41,8 +41,8 @@ Preserve these core design guarantees whenever adding features or modifying beha
 ## Repository & Module Map
 
 ```text
-streamx/
-├── Cargo.toml                  # Dependencies: clap 4, thiserror 2, ctrlc 3, windows-sys 0.59
+direct-unpack/
+├── Cargo.toml                  # Crate: directunpack, [[bin]]: dux; deps: clap 4, thiserror 2, ctrlc 3, windows-sys 0.59
 ├── .github/workflows/release.yml
 └── src/
     ├── main.rs                 # Entry point, CleanupRegistry, Ctrl+C handler, command handlers
