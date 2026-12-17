@@ -15,7 +15,7 @@ cargo build --release
 ```
 
 - **Test notes:** `extractor::tests::end_to_end_inspect_and_extract_mock_rar` silently returns early if `7z.exe` or `mock.rar` is absent in the environment; the other 3 tests in `src/extractor.rs` are pure unit tests for `7z.exe` output parsing.
-- **CI / Releases:** [.github/workflows/release.yml](.github/workflows/release.yml) runs on `windows-latest` when pushing `v*` tags (or via `workflow_dispatch`), executes `cargo test` and `cargo build --release`, and packages `dux.exe`, `README.md`, and optional `LICENSE` into `direct-unpack-x86_64-pc-windows-msvc.zip`.
+- **CI / Releases:** [.github/workflows/release.yml](.github/workflows/release.yml) runs on `windows-latest` when pushing `v*` tags (or via `workflow_dispatch` with a `tag` input), executes `cargo test` and `cargo build --release`, and packages `dux.exe`, `README.md`, and optional `LICENSE` into `direct-unpack-x86_64-pc-windows-msvc.zip`.
 
 ---
 
